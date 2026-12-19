@@ -12,6 +12,8 @@ build files, never upstream source. `README.md` says what the packages do and wh
   `CHANGELOG.md` entry; the release workflow fails a tag that differs from `package_version`.
 - `build.sh` fails when a `skip_ubuntu_patches` entry is missing from Ubuntu's series. Re-check the list when the
   Ubuntu version changes; never silence the check.
+- A pushed `openconnect/*` tag publishes a release. The GitHub ruleset "Release tags" lets only repository admins
+  create, move, or delete those tags.
 - `*.patch` files are exempt from EditorConfig, whitespace fixers, and Git's whitespace handling on purpose.
 
 ## Orientation
