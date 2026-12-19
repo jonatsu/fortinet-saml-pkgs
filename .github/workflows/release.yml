@@ -11,12 +11,21 @@ on:
     tags:
       - "openconnect/*"
 
+# Read-only by default; the release job grants itself write access.
 permissions:
-  contents: write
+  contents: read # Checking out the repository.
 
 jobs:
   release:
+    name: Build and publish the release
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write # Creating the release and uploading its assets.
+    # One run per tag; a rerun waits instead of racing the upload.
+    concurrency:
+      group: release-${{ github.ref_name }}
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

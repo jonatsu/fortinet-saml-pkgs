@@ -21,5 +21,6 @@ build files, never upstream source. `README.md` says what the packages do and wh
 - `just build openconnect` builds into `out/openconnect/`, the same way `.github/workflows/release.yml` does on a tag.
 - `pre-commit run --all-files` runs every hook; run it, and the build when a patch or build file changed, before
   calling work done.
+- After a workflow change, run `actionlint` and `uvx zizmor --offline --persona=auditor .github/workflows/`.
 - `openconnect/`: `package.conf` (pins and version) and `patches/`.
 - `CHANGELOG.md` follows Keep a Changelog, with headings that name the package and version.
