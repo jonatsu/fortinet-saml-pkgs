@@ -1,0 +1,61 @@
+# Builds a package's .deb files when its release tag is pushed and attaches
+# them, with a SHA256SUMS file, to a GitHub release of that tag.
+#
+# A tag names the package directory and the version its package.conf sets,
+# such as openconnect/9.12+git263.2592caa8-3.3+fortisaml3. A tag whose version
+# differs from package.conf fails before the build.
+name: Release
+
+on:
+  push:
+    tags:
+      - "openconnect/*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the tag against package.conf
+        id: tag
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          package=${TAG%%/*}
+          version=${TAG#*/}
+          # shellcheck source=/dev/null
+          source "${package}/package.conf"
+          if [[ ${version} != "${package_version}" ]]; then
+            printf '::error::Tag version %s differs from %s/package.conf (%s)\n' \
+              "${version}" "${package}" "${package_version}"
+            exit 1
+          fi
+          printf 'package=%s\n' "${package}" >> "${GITHUB_OUTPUT}"
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build the packages
+        env:
+          PACKAGE: ${{ steps.tag.outputs.package }}
+        run: |
+          docker buildx build --build-arg "PACKAGE=${PACKAGE}" --target export \
+            --output "type=local,dest=out/${PACKAGE}" .
+          cd "out/${PACKAGE}"
+          sha256sum -- *.deb > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          PACKAGE: ${{ steps.tag.outputs.package }}
+        run: |
+          gh release create "${TAG}" --title "${TAG}" \
+            --notes "The ${PACKAGE} packages for Ubuntu 26.04. Changes: CHANGELOG.md." \
+            out/"${PACKAGE}"/*.deb "out/${PACKAGE}/SHA256SUMS" "out/${PACKAGE}/build.log"

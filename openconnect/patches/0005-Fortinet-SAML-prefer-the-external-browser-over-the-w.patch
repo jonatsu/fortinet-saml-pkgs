@@ -1,0 +1,33 @@
+From 65d791a8a743957349382684186aece7684298e1 Mon Sep 17 00:00:00 2001
+From: Joonas Onatsu <284267409+jonatsu@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 20:59:07 +0200
+Subject: [PATCH 5/6] Fortinet SAML: prefer the external browser over the
+ webview
+
+NetworkManager's GNOME auth dialog registers both a webview and an
+external browser callback. The webview opens with no cookies, so the
+user signs in to the IdP again on every connect, while the default
+browser usually holds a live single sign-on session already.
+
+Take the external browser path whenever the caller offers it. A caller
+that registers only a webview keeps the webview.
+---
+ fortinet.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/fortinet.c b/fortinet.c
+index 43b12268..92675536 100644
+--- a/fortinet.c
++++ b/fortinet.c
+@@ -570,7 +570,10 @@ static int fortinet_saml_obtain_cookie(struct openconnect_info *vpninfo,
+ 		     _("Starting Fortinet SAML authentication at %s\n"),
+ 		     vpninfo->sso_login);
+ 
+-	if (vpninfo->open_webview) {
++	/* When the caller offers both, prefer the external browser: it already
++	 * holds the user's single sign-on session with the IdP, which a fresh
++	 * webview does not. */
++	if (vpninfo->open_webview && !vpninfo->open_ext_browser) {
+ 		/* GUI/NM mode: open webview directly, bypassing process_auth_form.
+ 		 * The webview callback (open_webview) opens the SAML start URL,
+ 		 * the IdP redirects to http://127.0.0.1:<port>/?id=<SESSION_ID>,

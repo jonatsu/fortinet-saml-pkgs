@@ -1,0 +1,43 @@
+From e22b56d16465a46b78e99a6413e1fabbeeaf662d Mon Sep 17 00:00:00 2001
+From: Joonas Onatsu <284267409+jonatsu@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 20:59:16 +0200
+Subject: [PATCH 6/6] Fortinet: choose SAML from the server URL
+
+NetworkManager's auth dialog runs openconnect without --saml-login, so
+the SAML path depends on detecting SAML from the gateway's login page.
+Some gateways that offer SAML serve a page without any of the markers
+the detection looks for, and the dialog then shows a username and
+password form instead.
+
+Take the SAML path when the server URL points at the gateway's SAML
+start page, as in https://vpn.example.com/remote/saml/start?realm=NAME.
+The realm comes from the URL, and the initial request is skipped,
+because following that page's redirect would lead to the IdP rather
+than the gateway. Any other URL keeps the normal login and detection.
+---
+ fortinet.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/fortinet.c b/fortinet.c
+index 92675536..ab6830e9 100644
+--- a/fortinet.c
++++ b/fortinet.c
+@@ -639,6 +639,18 @@ int fortinet_obtain_cookie(struct openconnect_info *vpninfo)
+ 	char *js_top_location = NULL;
+ 	int js_redirects = 0;
+ 
++	/* A server URL that points at the gateway's SAML start page asks for
++	 * SAML, so callers that cannot pass --saml-login, such as the
++	 * NetworkManager auth dialog, can choose it per connection. Its realm
++	 * is in the URL already, and fetching the page would follow the
++	 * redirect to the IdP, so skip the initial request. */
++	if (vpninfo->urlpath && !strncmp(vpninfo->urlpath, "remote/saml/start", 17)) {
++		realm = extract_realm(vpninfo->urlpath);
++		ret = fortinet_saml_obtain_cookie(vpninfo, realm);
++		free(realm);
++		return ret;
++	}
++
+ 	/* If --saml-login was specified, skip normal login and go straight to SAML */
+ 	if (vpninfo->saml_login_port) {
+ 		/* Fetch the initial page to get the realm */

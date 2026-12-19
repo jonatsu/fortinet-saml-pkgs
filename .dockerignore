@@ -1,0 +1,4 @@
+# The build reads only build.sh and one package directory.
+.git/
+.scratch/
+out/

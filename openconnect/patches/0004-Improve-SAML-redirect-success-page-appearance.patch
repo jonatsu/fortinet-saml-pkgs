@@ -1,0 +1,55 @@
+From 97166216105c61f81163eb48101539183ebe9652 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tomasz=20Ko=C5=82osowski?= <tomasz@kolosowscy.pl>
+Date: Fri, 20 Mar 2026 22:40:50 +0100
+Subject: [PATCH 4/6] Improve SAML redirect success page appearance
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Replace the plain-text success page served by the local SAML listener
+with a styled HTML page inspired by FortiClient's 'VPN Connecting'
+screen.  Shows a globe icon, connection indicator dots, and a message
+telling the user they can close the browser window.
+
+Signed-off-by: Tomasz Kołosowski <tomasz@kolosowscy.pl>
+---
+ fortinet.c | 26 +++++++++++++++++++++++---
+ 1 file changed, 23 insertions(+), 3 deletions(-)
+
+diff --git a/fortinet.c b/fortinet.c
+index 094c22fe..43b12268 100644
+--- a/fortinet.c
++++ b/fortinet.c
+@@ -238,9 +238,29 @@ int fortinet_sso_detect_done(struct openconnect_info *vpninfo,
+ static const char fortinet_saml_response_200[] =
+ 	"HTTP/1.1 200 OK\r\n"
+ 	"Connection: close\r\n"
+-	"Content-Type: text/html\r\n\r\n"
+-	"<html><title>SAML Login Success</title>"
+-	"<body>SAML authentication complete. You may close this window.</body></html>\r\n";
++	"Content-Type: text/html; charset=utf-8\r\n\r\n"
++	"<!DOCTYPE html>\n"
++	"<html><head><title>VPN Connecting</title>\n"
++	"<style>\n"
++	"  body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto,\n"
++	"         sans-serif; display: flex; justify-content: center; align-items: center;\n"
++	"         min-height: 100vh; margin: 0; background: #f0f4f8; color: #333; }\n"
++	"  .card { background: #fff; border-radius: 12px; padding: 40px 48px;\n"
++	"         box-shadow: 0 2px 12px rgba(0,0,0,0.1); text-align: center;\n"
++	"         max-width: 400px; }\n"
++	"  h1 { font-size: 22px; margin: 16px 0 8px; font-weight: 600; }\n"
++	"  p { color: #666; font-size: 14px; margin: 0; }\n"
++	"  .icon { font-size: 48px; }\n"
++	"  .dots { color: #4a9; font-size: 24px; letter-spacing: 4px;\n"
++	"         margin: 12px 0; }\n"
++	"</style></head>\n"
++	"<body><div class='card'>\n"
++	"  <div class='icon'>&#x1F310;</div>\n"
++	"  <div class='dots'>&bull;&bull;&bull;&bull;&bull;&bull;&bull;</div>\n"
++	"  <h1>VPN Connecting</h1>\n"
++	"  <p>Your VPN connection has been redirected to OpenConnect.</p>\n"
++	"  <p>You may close this browser window now.</p>\n"
++	"</div></body></html>\n";
+ 
+ static const char fortinet_saml_response_404[] =
+ 	"HTTP/1.1 404 Not Found\r\n"

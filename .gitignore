@@ -1,0 +1,5 @@
+# Package build output.
+out/
+
+# Task scratch space.
+.scratch/

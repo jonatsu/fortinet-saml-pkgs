@@ -1,0 +1,748 @@
+From 59c9fa174a354ac6ed5d494ef4d39db623560a35 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Tomasz=20Ko=C5=82osowski?= <tomasz@kolosowscy.pl>
+Date: Mon, 9 Mar 2026 23:07:30 +0100
+Subject: [PATCH 1/6] Add Fortinet SAML authentication support
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Implement SAML/SSO authentication for Fortinet SSL VPN, supporting both
+GUI (NetworkManager webview) and CLI (external browser with local HTTP
+listener) modes.
+
+The FortiGate SAML flow works as follows:
+1. GET / → JS redirect to /remote/login → detect saml_login=1
+2. Open SAML start URL in webview or external browser
+3. IdP authenticates user, redirects to http://127.0.0.1:<port>/?id=<session>
+4. Extract session ID and exchange it for SVPNCOOKIE via /remote/saml/auth_id
+
+Key changes:
+- fortinet.c: Add fortinet_sso_detect_done() to extract session ID from
+  webview URL changes, handle_fortinet_external_browser() for CLI mode
+  with local HTTP listener, fortinet_saml_exchange() for cookie exchange,
+  and fortinet_saml_obtain_cookie() orchestrating the full flow.
+  Auto-detect SAML via URL path or hidden saml_login=1 field in HTML.
+  In GUI mode, call open_webview directly bypassing process_auth_form
+  to prevent showing an empty username/password form.
+- hpke.c: Make spawn_browser() non-static so fortinet.c can reuse it.
+- library.c: Register fortinet_sso_detect_done as the SSO detect callback.
+- main.c: Add --saml-login[=PORT] CLI option to force SAML auth.
+- openconnect-internal.h: Declare new functions and saml_login_port field.
+
+Signed-off-by: Tomasz Kołosowski <tomasz@kolosowscy.pl>
+Co-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>
+---
+ fortinet.c             | 453 ++++++++++++++++++++++++++++++++++++++++-
+ hpke.c                 |  96 ++++-----
+ library.c              |   3 +-
+ main.c                 |  11 +
+ openconnect-internal.h |   6 +
+ 5 files changed, 510 insertions(+), 59 deletions(-)
+
+diff --git a/fortinet.c b/fortinet.c
+index 22b5982a..2565eff5 100644
+--- a/fortinet.c
++++ b/fortinet.c
+@@ -95,6 +95,372 @@ static int filter_opts(struct oc_text_buf *buf, const char *query, const char *i
+ 	return buf_error(buf);
+ }
+ 
++/*
++ * Extract realm parameter from urlpath query string.
++ * Returns a strdup'd string, or NULL if not found.
++ */
++static char *extract_realm(const char *urlpath)
++{
++	char *r;
++
++	if (!urlpath)
++		return NULL;
++
++	for (r = strchr(urlpath, '?'); r && *++r; r = strchr(r, '&')) {
++		if (!strncmp(r, "realm=", 6)) {
++			const char *end = strchrnul(r + 1, '&');
++			return strndup(r + 6, end - r - 6);
++		}
++	}
++	return NULL;
++}
++
++/*
++ * SSO detect done callback for Fortinet SAML.
++ * The IdP redirects the browser to http://127.0.0.1:<port>/?id=<SESSION_ID>.
++ * We look for the ?id= parameter in the URI.
++ */
++int fortinet_sso_detect_done(struct openconnect_info *vpninfo,
++			     const struct oc_webview_result *result)
++{
++	const char *id;
++	int len;
++
++	if (!result->uri)
++		return -EAGAIN;
++
++	/* Look for ?id= or &id= in the URI */
++	id = strstr(result->uri, "?id=");
++	if (!id)
++		id = strstr(result->uri, "&id=");
++	if (!id)
++		return -EAGAIN;
++
++	id += 4; /* skip "?id=" or "&id=" */
++
++	/* Validate session_id: alphanumeric, hyphens, underscores, dots; max 1024 chars */
++	len = 0;
++	while (id[len] && id[len] != '&' && id[len] != '#' && len < 1024) {
++		if (!isalnum((unsigned char)id[len]) && id[len] != '-' &&
++		    id[len] != '_' && id[len] != '.') {
++			vpn_progress(vpninfo, PRG_ERR,
++				     _("Invalid character in SAML session ID\n"));
++			return -EINVAL;
++		}
++		len++;
++	}
++
++	if (len == 0) {
++		vpn_progress(vpninfo, PRG_ERR,
++			     _("Empty SAML session ID\n"));
++		return -EINVAL;
++	}
++
++	free(vpninfo->sso_cookie_value);
++	vpninfo->sso_cookie_value = strndup(id, len);
++	if (!vpninfo->sso_cookie_value)
++		return -ENOMEM;
++
++	vpn_progress(vpninfo, PRG_INFO,
++		     _("Got SAML session ID (%d bytes)\n"), len);
++	return 0;
++}
++
++/*
++ * Hard-coded HTTP responses for the local SAML listener
++ */
++static const char fortinet_saml_response_200[] =
++	"HTTP/1.1 200 OK\r\n"
++	"Connection: close\r\n"
++	"Content-Type: text/html\r\n\r\n"
++	"<html><title>SAML Login Success</title>"
++	"<body>SAML authentication complete. You may close this window.</body></html>\r\n";
++
++static const char fortinet_saml_response_404[] =
++	"HTTP/1.1 404 Not Found\r\n"
++	"Connection: close\r\n"
++	"Content-Type: text/html\r\n"
++	"Content-Length: 0\r\n\r\n";
++
++/*
++ * Local HTTP listener for Fortinet SAML external browser flow.
++ * FortiGate redirects the browser to http://127.0.0.1:<port>/?id=<SESSION_ID>
++ * after successful SAML authentication.
++ */
++int handle_fortinet_external_browser(struct openconnect_info *vpninfo)
++{
++	int ret = 0;
++	int port = vpninfo->saml_login_port ? vpninfo->saml_login_port : 8020;
++	int listen_fd, optval;
++	struct sockaddr_in6 sin6 = { };
++
++	sin6.sin6_family = AF_INET6;
++	sin6.sin6_port = htons(port);
++	sin6.sin6_addr = in6addr_loopback;
++#ifdef SOCK_CLOEXEC
++	listen_fd = socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
++	if (listen_fd < 0)
++#endif
++	listen_fd = socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP);
++	if (listen_fd < 0) {
++		char *errstr;
++	sockerr:
++#ifdef _WIN32
++		errstr = openconnect__win32_strerror(WSAGetLastError());
++#else
++		errstr = strerror(errno);
++#endif
++		vpn_progress(vpninfo, PRG_ERR,
++			     _("Failed to listen on local port %d: %s\n"),
++			     port, errstr);
++#ifdef _WIN32
++		free(errstr);
++#endif
++		if (listen_fd >= 0)
++			closesocket(listen_fd);
++		return -EIO;
++	}
++
++	optval = 1;
++	(void)setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, (void *)&optval, sizeof(optval));
++
++	if (bind(listen_fd, (void *)&sin6, sizeof(sin6)) < 0)
++		goto sockerr;
++
++	if (listen(listen_fd, 1))
++		goto sockerr;
++
++	if (set_sock_nonblock(listen_fd))
++		goto sockerr;
++
++	/* Now that we are listening on the socket, we can spawn the browser */
++	if (vpninfo->open_ext_browser) {
++		ret = vpninfo->open_ext_browser(vpninfo, vpninfo->sso_login, vpninfo->cbdata);
++#if defined(HAVE_POSIX_SPAWN) || defined(_WIN32)
++	} else if (vpninfo->external_browser) {
++		ret = spawn_browser(vpninfo);
++#endif
++	} else {
++		vpn_progress(vpninfo, PRG_ERR,
++			     _("No external browser configured for SAML login\n"));
++		ret = -EINVAL;
++		goto out;
++	}
++	if (ret) {
++		vpn_progress(vpninfo, PRG_ERR,
++			     _("Failed to spawn external browser for %s\n"),
++			     vpninfo->sso_login);
++		goto out;
++	}
++
++	/* Wait for the browser to redirect back with the session ID */
++	while (1) {
++		char line[4096];
++		char *id_param, *id, *end;
++		int accept_fd, id_len, valid, i;
++
++		accept_fd = cancellable_accept(vpninfo, listen_fd);
++		if (accept_fd < 0) {
++			ret = accept_fd;
++			goto out;
++		}
++		vpn_progress(vpninfo, PRG_TRACE,
++			     _("Accepted incoming SAML browser connection on port %d\n"),
++			     port);
++
++		ret = cancellable_gets(vpninfo, accept_fd, line, sizeof(line));
++		if (ret < 10 || strncmp(line, "GET /", 5) ||
++		    strncmp(line + ret - 9, " HTTP/1.", 8)) {
++			vpn_progress(vpninfo, PRG_TRACE,
++				     _("Invalid incoming SAML browser request\n"));
++			closesocket(accept_fd);
++			continue;
++		}
++
++		/* Null-terminate the request path */
++		line[ret - 9] = 0;
++
++		/* Look for ?id= in the request path */
++		id_param = strstr(line + 4, "?id=");
++		if (!id_param)
++			id_param = strstr(line + 4, "&id=");
++		if (!id_param) {
++			cancellable_send(vpninfo, accept_fd,
++					 fortinet_saml_response_404,
++					 sizeof(fortinet_saml_response_404) - 1);
++			closesocket(accept_fd);
++			continue;
++		}
++
++		id = id_param + 4;
++		/* Find end of session ID */
++		end = id;
++		while (*end && *end != '&' && *end != '#' && *end != ' ')
++			end++;
++
++		id_len = end - id;
++		if (id_len == 0 || id_len > 1024) {
++			vpn_progress(vpninfo, PRG_ERR,
++				     _("Invalid SAML session ID length: %d\n"), id_len);
++			cancellable_send(vpninfo, accept_fd,
++					 fortinet_saml_response_404,
++					 sizeof(fortinet_saml_response_404) - 1);
++			closesocket(accept_fd);
++			continue;
++		}
++
++		/* Validate session_id characters */
++		valid = 1;
++		for (i = 0; i < id_len; i++) {
++			if (!isalnum((unsigned char)id[i]) && id[i] != '-' &&
++			    id[i] != '_' && id[i] != '.') {
++				valid = 0;
++				break;
++			}
++		}
++		if (!valid) {
++			vpn_progress(vpninfo, PRG_ERR,
++				     _("Invalid characters in SAML session ID\n"));
++			cancellable_send(vpninfo, accept_fd,
++					 fortinet_saml_response_404,
++					 sizeof(fortinet_saml_response_404) - 1);
++			closesocket(accept_fd);
++			continue;
++		}
++
++		/* Consume remaining HTTP headers */
++		while (cancellable_gets(vpninfo, accept_fd, line, sizeof(line)) > 0)
++			;
++
++		/* Send success response */
++		cancellable_send(vpninfo, accept_fd,
++				 fortinet_saml_response_200,
++				 sizeof(fortinet_saml_response_200) - 1);
++		closesocket(accept_fd);
++
++		/* Store session ID */
++		free(vpninfo->sso_cookie_value);
++		vpninfo->sso_cookie_value = strndup(id, id_len);
++		if (!vpninfo->sso_cookie_value) {
++			ret = -ENOMEM;
++			goto out;
++		}
++
++		vpn_progress(vpninfo, PRG_INFO,
++			     _("Got SAML session ID from external browser (%d bytes)\n"),
++			     id_len);
++		ret = 0;
++		break;
++	}
++
++ out:
++	closesocket(listen_fd);
++	return ret;
++}
++
++/*
++ * Exchange a SAML session_id for an SVPNCOOKIE.
++ * GET /remote/saml/auth_id?id=<session_id> → server sets SVPNCOOKIE.
++ */
++static int fortinet_saml_exchange(struct openconnect_info *vpninfo,
++				  const char *session_id)
++{
++	char *resp_buf = NULL;
++	int ret;
++
++	free(vpninfo->urlpath);
++	if (asprintf(&vpninfo->urlpath, "remote/saml/auth_id?id=%s", session_id) < 0)
++		return -ENOMEM;
++
++	ret = do_https_request(vpninfo, "GET", NULL, NULL, &resp_buf, NULL, HTTP_REDIRECT);
++
++	/* Check if we got an SVPNCOOKIE */
++	struct oc_vpn_option *cookie;
++	for (cookie = vpninfo->cookies; cookie; cookie = cookie->next) {
++		if (!strcmp(cookie->option, "SVPNCOOKIE")) {
++			free(vpninfo->cookie);
++			if (asprintf(&vpninfo->cookie, "SVPNCOOKIE=%s", cookie->value) < 0) {
++				free(resp_buf);
++				return -ENOMEM;
++			}
++			vpn_progress(vpninfo, PRG_INFO,
++				     _("Got SVPNCOOKIE via SAML exchange\n"));
++			free(resp_buf);
++			return 0;
++		}
++	}
++
++	vpn_progress(vpninfo, PRG_ERR,
++		     _("SAML exchange did not return SVPNCOOKIE (HTTP status %d)\n"), ret);
++	free(resp_buf);
++	return -EPERM;
++}
++
++/*
++ * Perform the Fortinet SAML authentication flow:
++ * 1. Build the SAML start URL
++ * 2. Present SSO form to trigger webview or external browser
++ * 3. Exchange session_id for SVPNCOOKIE
++ */
++static int fortinet_saml_obtain_cookie(struct openconnect_info *vpninfo,
++				       const char *realm)
++{
++	int ret;
++
++	/* Build the SAML start URL */
++	free(vpninfo->sso_login);
++	if (realm && *realm) {
++		if (asprintf(&vpninfo->sso_login,
++			     "https://%s:%d/remote/saml/start?redirect=1&realm=%s",
++			     vpninfo->hostname, vpninfo->port, realm) < 0)
++			return -ENOMEM;
++	} else {
++		if (asprintf(&vpninfo->sso_login,
++			     "https://%s:%d/remote/saml/start?redirect=1",
++			     vpninfo->hostname, vpninfo->port) < 0)
++			return -ENOMEM;
++	}
++
++	vpn_progress(vpninfo, PRG_INFO,
++		     _("Starting Fortinet SAML authentication at %s\n"),
++		     vpninfo->sso_login);
++
++	if (vpninfo->open_webview) {
++		/* GUI/NM mode: open webview directly, bypassing process_auth_form.
++		 * The webview callback (open_webview) opens the SAML start URL,
++		 * the IdP redirects to http://127.0.0.1:<port>/?id=<SESSION_ID>,
++		 * and sso_detect_done (fortinet_sso_detect_done) extracts it. */
++		ret = vpninfo->open_webview(vpninfo, vpninfo->sso_login, vpninfo->cbdata);
++		if (ret)
++			return ret;
++
++		if (!vpninfo->sso_cookie_value) {
++			vpn_progress(vpninfo, PRG_ERR,
++				     _("No SAML session ID received\n"));
++			return -EINVAL;
++		}
++	} else {
++		/* CLI mode: use external browser with local HTTP listener */
++		ret = handle_fortinet_external_browser(vpninfo);
++		if (ret)
++			return ret;
++
++		if (!vpninfo->sso_cookie_value) {
++			vpn_progress(vpninfo, PRG_ERR,
++				     _("No SAML session ID received\n"));
++			return -EINVAL;
++		}
++	}
++
++	vpn_progress(vpninfo, PRG_DEBUG,
++		     _("Exchanging SAML session ID for SVPNCOOKIE\n"));
++
++	ret = fortinet_saml_exchange(vpninfo, vpninfo->sso_cookie_value);
++	free(vpninfo->sso_cookie_value);
++	vpninfo->sso_cookie_value = NULL;
++	return ret;
++}
++
+ int fortinet_obtain_cookie(struct openconnect_info *vpninfo)
+ {
+ 	int ret, ftmpush;
+@@ -104,6 +470,19 @@ int fortinet_obtain_cookie(struct openconnect_info *vpninfo)
+ 	char *resp_buf = NULL, *realm = NULL, *tokeninfo_fields = NULL, *ti;
+ 	char *js_top_location = NULL;
+ 
++	/* If --saml-login was specified, skip normal login and go straight to SAML */
++	if (vpninfo->saml_login_port) {
++		/* Fetch the initial page to get the realm */
++		ret = do_https_request(vpninfo, "GET", NULL, NULL, &resp_buf, NULL, HTTP_REDIRECT);
++		if (ret >= 0)
++			realm = extract_realm(vpninfo->urlpath);
++
++		ret = fortinet_saml_obtain_cookie(vpninfo, realm);
++		free(realm);
++		free(resp_buf);
++		return ret;
++	}
++
+ 	req_buf = buf_alloc();
+ 	if (buf_error(req_buf)) {
+ 		ret = buf_error(req_buf);
+@@ -129,6 +508,7 @@ int fortinet_obtain_cookie(struct openconnect_info *vpninfo)
+ 		char *location = strndup(js_top_location + top_location_str_len, js_top_location_end - js_top_location - top_location_str_len);
+ 
+ 		/* Skip leading / if necessary */
++		free(vpninfo->urlpath);
+ 		if (location && location[0] == '/') {
+ 			vpninfo->urlpath = strdup(location + 1);
+ 			free(location);
+@@ -139,22 +519,75 @@ int fortinet_obtain_cookie(struct openconnect_info *vpninfo)
+ 		goto again;
+ 	}
+ 
++	/* Auto-detect SAML: check if we got redirected to /remote/saml/start
++	 * or if the response contains SAML-related content */
++	if ((vpninfo->urlpath && strstr(vpninfo->urlpath, "remote/saml/")) ||
++	    (resp_buf && (strstr(resp_buf, "/remote/saml/start") ||
++			  strstr(resp_buf, "top.location=\"/remote/saml/")))) {
++		vpn_progress(vpninfo, PRG_INFO,
++			     _("Detected Fortinet SAML authentication\n"));
++		realm = extract_realm(vpninfo->urlpath);
++		ret = fortinet_saml_obtain_cookie(vpninfo, realm);
++		goto out;
++	}
++
++	/* Auto-detect SAML from login page: FortiGate includes a hidden field
++	 * <input type=hidden name=saml_login id=saml_login_id value="1">
++	 * when SAML is enabled. Parse with libxml2 to handle any quoting style. */
++	if (resp_buf) {
++		char *url = internal_get_url(vpninfo);
++		xmlDocPtr doc = htmlReadMemory(resp_buf, strlen(resp_buf), url, NULL,
++					       HTML_PARSE_RECOVER|HTML_PARSE_NOERROR|HTML_PARSE_NOWARNING|HTML_PARSE_NONET);
++		free(url);
++		if (doc) {
++			int saml_detected = 0;
++			xmlNode *root = xmlDocGetRootElement(doc);
++			/* Walk the entire document tree looking for the saml_login input */
++			for (xmlNode *node = root; node && !saml_detected; ) {
++				if (node->type == XML_ELEMENT_NODE &&
++				    xmlnode_is_named(node, "input")) {
++					char *name = NULL, *val = NULL;
++					if (!xmlnode_get_prop(node, "name", &name) &&
++					    !xmlnode_get_prop(node, "value", &val) &&
++					    name && !strcmp(name, "saml_login") &&
++					    val && !strcmp(val, "1")) {
++						saml_detected = 1;
++					}
++					free(name);
++					free(val);
++				}
++				/* Depth-first traversal */
++				if (node->children)
++					node = node->children;
++				else if (node->next)
++					node = node->next;
++				else {
++					while (node->parent && !node->parent->next)
++						node = node->parent;
++					node = node->parent ? node->parent->next : NULL;
++				}
++			}
++			xmlFreeDoc(doc);
++
++			if (saml_detected) {
++				vpn_progress(vpninfo, PRG_INFO,
++					     _("Detected SAML login support (saml_login=1) on FortiGate\n"));
++				realm = extract_realm(vpninfo->urlpath);
++				ret = fortinet_saml_obtain_cookie(vpninfo, realm);
++				goto out;
++			}
++		}
++	}
++
+ 	/* XX: Fortinet's initial 'GET /' normally redirects to /remote/login.
+ 	 * If a valid, non-default "realm" is specified (~= usergroup or authgroup),
+ 	 * it will appear as a query parameter of the resulting URL, and we need to
+ 	 * capture and save it. That is, for example:
+ 	 *   'GET /MyRealmName' will redirect to '/remote/login?realm=MyRealmName'
+ 	 */
+-	if (vpninfo->urlpath) {
+-		for (realm = strchr(vpninfo->urlpath, '?'); realm && *++realm; realm=strchr(realm, '&')) {
+-			if (!strncmp(realm, "realm=", 6)) {
+-				const char *end = strchrnul(realm+1, '&');
+-				realm = strndup(realm+6, end-realm-6);
+-				vpn_progress(vpninfo, PRG_INFO, _("Got login realm '%s'\n"), realm);
+-				break;
+-			}
+-		}
+-	}
++	realm = extract_realm(vpninfo->urlpath);
++	if (realm)
++		vpn_progress(vpninfo, PRG_INFO, _("Got login realm '%s'\n"), realm);
+ 
+ 	/* XX: Fortinet HTML forms *seem* like they should be about as easy to follow
+ 	 * as Juniper HTML forms, but some redirects use Javascript EXCLUSIVELY (no
+diff --git a/hpke.c b/hpke.c
+index 551ae4c6..ef2c385f 100644
+--- a/hpke.c
++++ b/hpke.c
+@@ -17,6 +17,54 @@
+ 
+ #include "openconnect-internal.h"
+ 
++#ifdef HAVE_POSIX_SPAWN
++int spawn_browser(struct openconnect_info *vpninfo)
++{
++	vpn_progress(vpninfo, PRG_TRACE, _("Spawning external browser '%s'\n"),
++		     vpninfo->external_browser);
++
++	int ret = 0;
++	pid_t pid = 0;
++	char *browser_argv[3] = { (char *)vpninfo->external_browser, vpninfo->sso_login, NULL };
++	posix_spawn_file_actions_t file_actions, *factp = NULL;
++
++	if (!posix_spawn_file_actions_init(&file_actions)) {
++		factp = &file_actions;
++		posix_spawn_file_actions_adddup2(&file_actions, STDERR_FILENO, STDOUT_FILENO);
++	}
++
++	if (posix_spawn(&pid, vpninfo->external_browser, factp, NULL, browser_argv, environ)) {
++		ret = -errno;
++		vpn_perror(vpninfo, _("Spawn browser"));
++	}
++	if (factp)
++		posix_spawn_file_actions_destroy(factp);
++
++	return ret;
++}
++#elif defined(_WIN32)
++int spawn_browser(struct openconnect_info *vpninfo)
++{
++	HINSTANCE rv;
++	char *errstr;
++
++	vpn_progress(vpninfo, PRG_TRACE, _("Spawning external browser '%s'\n"),
++		     vpninfo->external_browser);
++
++	rv = ShellExecute(NULL, vpninfo->external_browser, vpninfo->sso_login,
++			  NULL, NULL, SW_SHOWNORMAL);
++
++	if ((intptr_t)rv > 32)
++		return 0;
++
++	errstr = openconnect__win32_strerror(GetLastError());
++	vpn_progress(vpninfo, PRG_ERR, "Failed to spawn browser: %s\n",
++		     errstr);
++	free(errstr);
++	return -EIO;
++}
++#endif
++
+ #ifndef HAVE_HPKE_SUPPORT
+ int handle_external_browser(struct openconnect_info *vpninfo)
+ {
+@@ -52,54 +100,6 @@ static const char response_200[] =
+ 	"Content-Type: text/html\r\n\r\n"
+ 	"<html><title>Success</title><body>Success</body></html>\r\n";
+ 
+-#ifdef HAVE_POSIX_SPAWN
+-static int spawn_browser(struct openconnect_info *vpninfo)
+-{
+-	vpn_progress(vpninfo, PRG_TRACE, _("Spawning external browser '%s'\n"),
+-		     vpninfo->external_browser);
+-
+-	int ret = 0;
+-	pid_t pid = 0;
+-	char *browser_argv[3] = { (char *)vpninfo->external_browser, vpninfo->sso_login, NULL };
+-	posix_spawn_file_actions_t file_actions, *factp = NULL;
+-
+-	if (!posix_spawn_file_actions_init(&file_actions)) {
+-		factp = &file_actions;
+-		posix_spawn_file_actions_adddup2(&file_actions, STDERR_FILENO, STDOUT_FILENO);
+-	}
+-
+-	if (posix_spawn(&pid, vpninfo->external_browser, factp, NULL, browser_argv, environ)) {
+-		ret = -errno;
+-		vpn_perror(vpninfo, _("Spawn browser"));
+-	}
+-	if (factp)
+-		posix_spawn_file_actions_destroy(factp);
+-
+-	return ret;
+-}
+-#elif defined(_WIN32)
+-static int spawn_browser(struct openconnect_info *vpninfo)
+-{
+-	HINSTANCE rv;
+-	char *errstr;
+-
+-	vpn_progress(vpninfo, PRG_TRACE, _("Spawning external browser '%s'\n"),
+-		     vpninfo->external_browser);
+-
+-	rv = ShellExecute(NULL, vpninfo->external_browser, vpninfo->sso_login,
+-			  NULL, NULL, SW_SHOWNORMAL);
+-
+-	if ((intptr_t)rv > 32)
+-		return 0;
+-
+-	errstr = openconnect__win32_strerror(GetLastError());
+-	vpn_progress(vpninfo, PRG_ERR, "Failed to spawn browser: %s\n",
+-		     errstr);
+-	free(errstr);
+-	return -EIO;
+-}
+-#endif
+-
+ /*
+  * If we use an external browser where we can't just snoop for cookies
+  * or completion... how do we get the results back? Cisco's answer:
+diff --git a/library.c b/library.c
+index b5e74e9b..667b7a4c 100644
+--- a/library.c
++++ b/library.c
+@@ -388,6 +388,7 @@ static const struct vpn_proto openconnect_protos[] = {
+ 		.tcp_mainloop = ppp_tcp_mainloop,
+ 		.add_http_headers = fortinet_common_headers,
+ 		.obtain_cookie = fortinet_obtain_cookie,
++		.sso_detect_done = fortinet_sso_detect_done,
+ 		.secure_cookie = "SVPNCOOKIE",
+ 		.udp_protocol = "DTLS",
+ #ifdef HAVE_DTLS
+@@ -1860,7 +1861,7 @@ int process_auth_form(struct openconnect_info *vpninfo, struct oc_auth_form *for
+ 		vpninfo->sso_cookie_value = NULL;
+ 		vpninfo->sso_username = NULL;
+ 
+-		/* Handle the special Cisco external browser mode */
++		/* Handle external browser mode */
+ 		if (vpninfo->sso_browser_mode && !strcmp(vpninfo->sso_browser_mode, "external")) {
+ 			ret = handle_external_browser(vpninfo);
+ 		} else if (vpninfo->open_webview) {
+diff --git a/main.c b/main.c
+index 6c21796b..c1ca9de0 100644
+--- a/main.c
++++ b/main.c
+@@ -220,6 +220,7 @@ enum {
+ 	OPT_MULTICERT_CERT,
+ 	OPT_MULTICERT_KEY,
+ 	OPT_MULTICERT_KEY_PASSWORD,
++	OPT_SAML_LOGIN,
+ };
+ 
+ #ifdef __sun__
+@@ -321,6 +322,7 @@ static const struct option long_options[] = {
+ 	OPTION("mca-certificate", 1, OPT_MULTICERT_CERT),
+ 	OPTION("mca-key", 1, OPT_MULTICERT_KEY),
+ 	OPTION("mca-key-password", 1, OPT_MULTICERT_KEY_PASSWORD),
++	OPTION("saml-login", 2, OPT_SAML_LOGIN),
+ 	OPTION(NULL, 0, 0)
+ };
+ 
+@@ -1036,6 +1038,7 @@ static void usage(void)
+ 	printf("  -g, --usergroup=GROUP           %s\n", _("Set path of initial request URL"));
+ 	printf("  -p, --key-password=PASS         %s\n", _("Set key passphrase or TPM SRK PIN"));
+ 	printf("      --external-browser=BROWSER  %s\n", _("Set external browser executable"));
++	printf("      --saml-login[=PORT]         %s\n", _("Force SAML login (default port 8020)"));
+ 	printf("      --key-password-from-fsid    %s\n", _("Key passphrase is fsid of file system"));
+ 	printf("      --token-mode=MODE           %s\n", _("Software token type: rsa, totp, hotp or oidc"));
+ 	printf("      --token-secret=STRING       %s\n", _("Software token secret or oidc token"));
+@@ -1607,6 +1610,8 @@ static int autocomplete(int argc, char **argv)
+ 			/* disable password autocomplete */
+ 			case OPT_MULTICERT_KEY_PASSWORD: /* --mca-key-password */
+ 				break;
++			case OPT_SAML_LOGIN: /* --saml-login */
++				break;
+ 			default:
+ 				fprintf(stderr, _("Unhandled autocomplete for option %d '--%s'. Please report.\n"),
+ 					opt, long_options[longidx].name);
+@@ -2286,6 +2291,12 @@ int main(int argc, char *argv[])
+ 			free(vpninfo->certinfo[1].password);
+ 			vpninfo->certinfo[1].password = dup_config_arg();
+ 			break;
++		case OPT_SAML_LOGIN:
++			if (config_arg)
++				vpninfo->saml_login_port = atoi(config_arg);
++			else
++				vpninfo->saml_login_port = 8020;
++			break;
+ 		case OPT_SERVER:
+ 			server_url = keep_config_arg();
+ 			break;
+diff --git a/openconnect-internal.h b/openconnect-internal.h
+index abf45bbd..ff540f34 100644
+--- a/openconnect-internal.h
++++ b/openconnect-internal.h
+@@ -802,6 +802,7 @@ struct openconnect_info {
+ 	char *sso_error_cookie;
+ 	char *sso_cookie_value;
+ 	char *sso_browser_mode;
++	int saml_login_port;		/* Port for SAML external browser listener (0 = disabled) */
+ 
+ 	int verbose;
+ 	void *cbdata;
+@@ -1365,6 +1366,8 @@ int fortinet_obtain_cookie(struct openconnect_info *vpninfo);
+ int fortinet_connect(struct openconnect_info *vpninfo);
+ int fortinet_bye(struct openconnect_info *vpninfo, const char *reason);
+ int fortinet_dtls_catch_svrhello(struct openconnect_info *vpninfo, struct pkt *pkt);
++int fortinet_sso_detect_done(struct openconnect_info *vpninfo, const struct oc_webview_result *result);
++int handle_fortinet_external_browser(struct openconnect_info *vpninfo);
+ 
+ /* ppp.c */
+ struct oc_ppp;
+@@ -1676,6 +1679,9 @@ void openconnect_set_juniper(struct openconnect_info *vpninfo);
+ 
+ /* hpke.c */
+ int handle_external_browser(struct openconnect_info *vpninfo);
++#if defined(HAVE_POSIX_SPAWN) || defined(_WIN32)
++int spawn_browser(struct openconnect_info *vpninfo);
++#endif
+ 
+ /* version.c */
+ extern const char openconnect_version_str[];
